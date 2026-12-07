@@ -1,11 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { canPreviewMailboxImage } from '../../src/mailbox-domain';
 import type { ProtectionClaim, ProtectionOrder } from '../../src/protection-types';
 import { request } from '../protection/api';
 import { CustomerTagsDialog, TagBadges } from './Tags';
 import { OrderSummary } from './OrderView';
 import { OrderDetail } from '../protection/Orders';
 import { ClaimDetail } from '../protection/Claims';
-import type { ClaimCandidate, MailboxAgent, MailboxConversation, MailboxMessage, MailboxNote } from './api';
+import type { ClaimCandidate, MailboxAgent, MailboxAttachment, MailboxConversation, MailboxMessage, MailboxNote } from './api';
 
 function dateTime(value: string): string {
   const date = new Date(value);
@@ -228,6 +229,28 @@ export function compactMailBody(body: string): string {
   return body.replace(/\r\n?/g, '\n').replace(/\n[ \t]*\n(?:[ \t]*\n)+/g, '\n\n').trim();
 }
 
+function Attachment({ file }: { file: MailboxAttachment }) {
+  const [failed, setFailed] = useState(false);
+  if (!file.available) {
+    const reasons: Record<string, string> = { file_too_large: '单个附件超过 10 MB', message_too_large: '附件总大小超过 25 MB',
+      too_many_files: '附件超过 6 个', unsupported_type: '不支持此格式' };
+    return <li>{file.filename}（未保存，{reasons[file.omitted_reason || ''] || '请在原邮箱查看'}）</li>;
+  }
+  const url = `/api/admin/mailbox/attachments/${file.id}`;
+  const bytes = Number(file.size_bytes);
+  const size = bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.ceil(bytes / 1024)} KB`;
+  const preview = !failed && canPreviewMailboxImage(file.mime_type, bytes);
+  return <li className={preview ? 'mb-image-attachment' : undefined}>
+    {preview && <a className="mb-image-preview" href={`${url}?preview=1`} target="_blank" rel="noopener noreferrer"
+      aria-label={`在新标签页放大查看 ${file.filename}`} title="放大查看">
+      <img src={`${url}?preview=1`} alt={file.filename} loading="lazy" decoding="async" onError={() => setFailed(true)} />
+    </a>}
+    <div className="mb-attachment-details"><span title={file.filename}>{file.filename}</span>
+      <span>{size}</span><a href={url} download={file.filename} aria-label={`下载 ${file.filename}`}>下载</a></div>
+    {failed && <span>预览失败，请下载原图查看。</span>}
+  </li>;
+}
+
 function MessageCard({ message }: { message: MailboxMessage }) {
   const outbound = message.direction === 'outgoing';
   const sender = outbound ? message.agent_name || '客服' : message.sender_email;
@@ -237,9 +260,9 @@ function MessageCard({ message }: { message: MailboxMessage }) {
       <time dateTime={message.sent_at}>{dateTime(message.sent_at)}</time></div>
     <div className="mb-message-card"><h3 className="mb-message-subject">{message.subject?.trim() || '无主题邮件'}</h3>
     <div className="mb-body">{compactMailBody(message.body_text)}</div>
-    {message.attachments?.length > 0 && <ul className="mb-attachments">{message.attachments.map(attachment => <li key={attachment.id}>
-      {attachment.available ? <a href={`/api/admin/mailbox/attachments/${attachment.id}`}>{attachment.filename}</a> : <span>{attachment.filename}（未保存：{attachment.omitted_reason || '不支持'}）</span>}
-    </li>)}</ul>}
+    {message.attachments?.length > 0 && <ul className="mb-attachments" aria-label="邮件附件">
+      {message.attachments.map(file => <Attachment key={file.id} file={file} />)}
+    </ul>}
     {outbound && <span className={`mb-delivery mb-delivery-${message.status}`}>{deliveryLabels[message.status] || message.status}</span>}
     </div></div>
   </article>;

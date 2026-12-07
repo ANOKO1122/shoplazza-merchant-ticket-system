@@ -10,6 +10,14 @@ import './styles.css';
 type Scope = 'all' | 'open' | 'resolved';
 const scopes: { value: Scope; label: string }[] = [{ value: 'all', label: '全部' }, { value: 'open', label: '未处理' }, { value: 'resolved', label: '已处理' }];
 type MailboxStatus = { configured: boolean; last_success_at: string | null; last_error: string | null };
+const syncErrors: Record<string, string> = {
+  imap_auth_failed: '收件登录失败，请管理员检查邮箱客户端密码和 IMAP 权限。',
+  imap_connect_failed: '暂时无法连接收件服务器。',
+  imap_open_failed: '已登录邮箱，但无法打开收件箱。',
+  imap_search_failed: '检索新邮件失败。',
+  imap_fetch_failed: '读取新邮件失败。',
+  mailbox_store_failed: '读取或保存本地邮件数据失败，请管理员检查数据库和附件存储。',
+};
 
 function errorText(error: unknown): string {
   if (error instanceof MailboxApiError) {
@@ -96,6 +104,7 @@ function App() {
         try {
           const read = await mailboxApi<{ conversation: MailboxConversation }>(`/conversations/${id}`, jsonRequest('PATCH', { version: next.version, mark_read: true }));
           next = read.conversation;
+          document.dispatchEvent(new Event('mailbox:unread-changed'));
           void loadList();
         } catch { /* Another agent may have read it already; the next refresh reconciles. */ }
       }
@@ -107,15 +116,18 @@ function App() {
 
   useEffect(() => { setLoadingList(true); loadList(); }, [loadList]);
   useEffect(() => { if (selectedId) loadDetail(selectedId); else setDetail(null); }, [selectedId, loadDetail]);
+  const loadStatus = useCallback(() => {
+    mailboxApi<{ mailbox: MailboxStatus }>('/status').then(result => setMailbox(result.mailbox)).catch(caught => setError(errorText(caught)));
+  }, []);
   useEffect(() => {
     const refresh = () => {
-      mailboxApi<{ mailbox: MailboxStatus }>('/status').then(result => setMailbox(result.mailbox)).catch(caught => setError(errorText(caught)));
+      loadStatus();
       mailboxApi<{ agents: MailboxAgent[] }>('/agents').then(result => setAgents(result.agents)).catch(() => undefined);
     };
     refresh();
     const timer = setInterval(refresh, 60_000);
     return () => clearInterval(timer);
-  }, []);
+  }, [loadStatus]);
   useEffect(() => {
     const timer = setInterval(() => { loadList(); if (selectedId) loadDetail(selectedId); }, 30_000);
     return () => clearInterval(timer);
@@ -154,6 +166,7 @@ function App() {
   async function update(change: { assignee_id?: number | null; status?: 'open' | 'resolved'; mark_read?: boolean; mark_unread?: boolean }) {
     if (!detail) return;
     const changed = await action(async () => (await mailboxApi<{ conversation: MailboxConversation }>(`/conversations/${detail.id}`, jsonRequest('PATCH', { version: detail.version, ...change }))).conversation);
+    if (changed && (change.mark_read || change.mark_unread)) document.dispatchEvent(new Event('mailbox:unread-changed'));
     if (changed && change.mark_unread) backToList();
   }
   async function addNote(body: string) {
@@ -212,15 +225,19 @@ function App() {
   }
   const loadTags = useCallback(() => { mailboxApi<{ tags: MailboxTag[] }>('/tags').then(result => setTags(result.tags)).catch(caught => setError(errorText(caught))); }, []);
   useEffect(() => { loadTags(); const timer = setInterval(loadTags, 60_000); return () => clearInterval(timer); }, [loadTags]);
-  function refresh() { loadList(); loadTags(); if (selectedId) loadDetail(selectedId); }
+  function refresh() { loadStatus(); loadList(); loadTags(); if (selectedId) loadDetail(selectedId); }
+  const lastSync = mailbox?.last_success_at ? new Date(mailbox.last_success_at).toLocaleString('zh-CN') : '';
 
   return <div className="mb-app"><header className="mb-topbar"><div><a className="mb-mobile-home" href="/thinkpro-admin">← 后台首页</a><h1>客服收件箱</h1><p>customersupport@reply.us-seel.com</p></div>
     <label className="mb-search mb-topbar-search"><span className="mb-visually-hidden">搜索订单号、保障单号或客户邮箱</span><input type="search" value={query} onChange={event => { setQuery(event.target.value); if (showMobileDetail && window.innerWidth <= 690) backToList(); }} placeholder="搜索订单号、保障单号、客户邮箱" /></label>
-    <div className="mb-topbar-actions"><span className={`mb-connection ${mailbox?.configured && !mailbox.last_error ? 'connected' : ''}`}>
-      {mailbox?.configured ? mailbox.last_error ? '同步异常' : mailbox.last_success_at ? '邮箱已连接' : '等待首次同步' : '邮箱尚未连接'}</span>
+    <div className="mb-topbar-actions"><span title={lastSync ? `上次同步成功于 ${lastSync}` : undefined}
+      className={`mb-connection ${mailbox?.configured && lastSync && !mailbox.last_error ? 'connected' : ''}`}>
+      {!mailbox ? '正在检查' : mailbox.configured ? mailbox.last_error ? '同步异常' : lastSync ? '邮箱已连接' : '等待首次同步' : '邮箱尚未连接'}</span>
       <button type="button" className="mb-button" onClick={refresh}>刷新</button></div></header>
     {mailbox && !mailbox.configured && <div className="mb-alert" role="status">收件箱尚未连接。请管理员完成邮箱连接后刷新页面。</div>}
-    {mailbox?.last_error && <div className="mb-alert" role="alert">邮件同步遇到问题。已保存的会话仍可查看，请检查邮箱连接。</div>}
+    {mailbox?.configured && mailbox.last_error && <div className="mb-alert" role="alert">
+      {syncErrors[mailbox.last_error] || '邮件同步失败。'}系统会自动重试，已保存的会话仍可查看。{lastSync && `上次同步成功于 ${lastSync}。`}
+    </div>}
     <main className={`mb-workspace ${showMobileDetail ? 'mb-mobile-detail' : ''}`}>
       <section className="mb-list-panel" aria-label="会话列表"><div className="mb-list-header"><div className="mb-list-heading"><h2>会话 <span>{total}</span></h2></div>
         <div className="mb-scope-tabs" role="tablist" aria-label="处理分类">{scopes.map((item, index) => <button type="button" key={item.value} role="tab" aria-selected={scope === item.value} tabIndex={scope === item.value ? 0 : -1}

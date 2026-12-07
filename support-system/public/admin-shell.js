@@ -55,11 +55,44 @@
     return '<div class="app"><aside class="sidebar" id="adminShell"><div class="sidebar-header"><img src="/assets/logo.png" alt="" onerror="this.style.display=\'none\'"><span class="sidebar-title">客服后台</span></div><nav class="nav-menu">' + items + '</nav><div class="sidebar-footer"><span>v1.0.0</span><span id="adminUserName">' + esc(name) + '</span></div></aside><div class="main" id="mainArea"></div></div>';
   }
 
+  function watchMailboxUnread(link) {
+    if (link.querySelector('.nav-unread')) return;
+    var badge = document.createElement('span');
+    badge.className = 'nav-unread';
+    badge.hidden = true;
+    badge.setAttribute('role', 'status');
+    link.appendChild(badge);
+    var request = 0;
+    var lastCount = 0;
+    async function refresh() {
+      if (document.hidden) return;
+      var current = ++request;
+      try {
+        var response = await fetch('/api/admin/mailbox/unread-count', { credentials: 'same-origin' });
+        if (!response.ok) return;
+        var data = await response.json();
+        if (current !== request || !data.ok || !Number.isSafeInteger(data.count) || data.count < 0) return;
+        if (data.count === lastCount) return;
+        lastCount = data.count;
+        badge.hidden = data.count === 0;
+        badge.textContent = data.count > 99 ? '99+' : String(data.count);
+        badge.title = data.count + ' 封未读邮件';
+        badge.setAttribute('aria-label', badge.title);
+      } catch (e) { /* Keep the last known count until the next refresh. */ }
+    }
+    refresh();
+    // The sidebar survives soft navigation, unlike page-specific timers.
+    rawSetInterval(refresh, 30000);
+    document.addEventListener('visibilitychange', refresh);
+    document.addEventListener('mailbox:unread-changed', refresh);
+  }
+
   function setActive(path) {
     var shell = document.getElementById('adminShell');
     if (!shell) return;
     shell.querySelectorAll('.nav-item').forEach(function (link) {
       if (link.getAttribute('target') === '_blank') return;
+      if (link.getAttribute('href') === '/thinkpro-admin/mailbox') watchMailboxUnread(link);
       link.classList.toggle('active', navMatch(link.getAttribute('href'), path));
     });
   }
@@ -116,9 +149,10 @@
     var app = document.getElementById('app');
     if (!app) {
       document.body.innerHTML = '<div id="app">' + html + '</div>';
-      return;
+    } else {
+      app.innerHTML = html;
     }
-    app.innerHTML = html;
+    setActive(path);
   }
 
   function closeOverlays() {

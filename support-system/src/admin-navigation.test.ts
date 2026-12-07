@@ -27,6 +27,8 @@ test('React mailbox page opens with a full navigation so its bundle mounts', () 
 // reconciliation and active-state behavior execute the real admin-shell.js.
 class Node {
   id = '';
+  hidden = false;
+  title = '';
   className = '';
   innerHTML = '';
   textContent = '';
@@ -75,29 +77,69 @@ function link(href: string, target?: string) {
   return node;
 }
 
-function fixture(links: Node[], current = '/thinkpro-admin/email-templates', fresh = false) {
+function fixture(links: Node[], current = '/thinkpro-admin/email-templates', fresh = false, unreadCount = 0) {
   const menu = new Node('nav'); menu.className = 'nav-menu'; links.forEach(item => menu.appendChild(item));
   const aside = new Node('aside'); aside.className = 'sidebar'; aside.appendChild(menu);
   const main = new Node(); main.className = 'main';
   const app = new Node(); app.id = 'app';
-  const ready: Array<() => void> = [];
+  const events = new Map<string, Array<() => void>>();
+  const timers: Array<() => void> = [];
   const document = {
     readyState: 'loading',
+    hidden: false,
     body: new Node('body'),
     createElement: (tag: string) => new Node(tag),
     getElementById: (id: string) => id === aside.id ? aside : id === main.id ? main : id === app.id ? app : null,
     querySelector: (selector: string) => fresh ? null : selector.includes('sidebar') ? aside : selector === '.app > .main' ? main : null,
     querySelectorAll: () => [],
-    addEventListener: (event: string, callback: () => void) => { if (event === 'DOMContentLoaded') ready.push(callback); },
+    addEventListener: (event: string, callback: () => void) => { events.set(event, [...(events.get(event) || []), callback]); },
   };
-  const context = vm.createContext({ document, location: { pathname: current, origin: 'https://support.example.test' }, URL, setInterval, clearInterval, console, addEventListener() {} });
+  const dispatch = (event: string) => events.get(event)?.forEach(callback => callback());
+  const context = vm.createContext({
+    document, location: { pathname: current, origin: 'https://support.example.test' }, URL, clearInterval, console, addEventListener() {},
+    setInterval: (callback: () => void) => timers.push(callback),
+    fetch: async (path: string) => ({ ok: path === '/api/admin/mailbox/unread-count', json: async () => ({ ok: true, count: unreadCount }) }),
+  });
   context.window = context;
   vm.runInContext(source, context, { filename: 'admin-shell.js' });
-  ready.forEach(callback => callback());
-  return { menu, aside, main, app, context };
+  dispatch('DOMContentLoaded');
+  return { menu, aside, main, app, context, timers, dispatch, setUnread: (count: number) => { unreadCount = count; } };
 }
 
 function paths(menu: Node) { return menu.querySelectorAll('a.nav-item').map(item => new URL(item.href, 'https://support.example.test').pathname); }
+
+test('mailbox badge tracks unread mail across pages, hides at zero and refreshes after read actions', async () => {
+  const view = fixture([], '/thinkpro-admin', false, 3);
+  const settle = () => new Promise<void>(resolve => setImmediate(resolve));
+  await settle();
+  const badge = view.menu.querySelector('a[href="/thinkpro-admin/mailbox"]')?.querySelector('.nav-unread');
+  assert.ok(badge);
+  assert.equal(badge.hidden, false);
+  assert.equal(badge.textContent, '3');
+  assert.equal(badge.getAttribute('aria-label'), '3 封未读邮件');
+  view.context.adminFrame('/thinkpro-admin/settings');
+  assert.equal(view.timers.length, 1);
+  assert.equal(view.menu.querySelectorAll('.nav-unread').length, 1);
+  view.setUnread(0);
+  view.dispatch('mailbox:unread-changed');
+  await settle();
+  assert.equal(badge.hidden, true);
+  view.setUnread(105);
+  view.timers[0]();
+  await settle();
+  assert.equal(badge.hidden, false);
+  assert.equal(badge.textContent, '99+');
+  assert.equal(badge.title, '105 封未读邮件');
+  view.context.document.hidden = true;
+  view.setUnread(7);
+  view.timers[0]();
+  await settle();
+  assert.equal(badge.textContent, '99+');
+  view.context.document.hidden = false;
+  view.dispatch('visibilitychange');
+  await settle();
+  assert.equal(badge.textContent, '7');
+});
 
 test('adopting the real template sidebar restores every master navigation entry', () => {
   const html = fs.readFileSync(path.join(publicDir, 'email-templates.html'), 'utf8');

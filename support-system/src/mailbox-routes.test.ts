@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import express from 'express';
+import sharp from 'sharp';
 import { Pool } from 'pg';
 import { AddressInfo } from 'node:net';
 import { once } from 'node:events';
@@ -40,6 +41,11 @@ test('mailbox API requires agent session and origin, and serves attachments only
     const cookie = `support_session=${token}`;
     assert.equal((await fetch(`${base}/api/admin/mailbox/status`)).status, 401);
     assert.equal((await fetch(`${base}/api/admin/mailbox/status`, { headers: { Cookie: cookie } })).status, 200);
+
+    const unreadUrl = `${base}/api/admin/mailbox/unread-count`;
+    const unreadCount = async () => (await fetch(unreadUrl, { headers: { Cookie: cookie } })).json();
+    assert.equal((await fetch(unreadUrl)).status, 401);
+    assert.deepEqual(await unreadCount(), { ok: true, count: 0 });
 
     const conversationId = Number((await pool.query(`INSERT INTO support_mailbox_conversations(subject,customer_email)
       VALUES('Question','buyer@example.invalid') RETURNING id`)).rows[0].id);
@@ -112,6 +118,9 @@ test('mailbox API requires agent session and origin, and serves attachments only
     const initialTags = await (await fetch(tagsUrl, { headers: auth })).json() as any;
     assert.deepEqual(initialTags.customer.tag_ids, []);
     const secondConversation = Number((await pool.query("INSERT INTO support_mailbox_conversations(customer_email) VALUES('BUYER@example.invalid') RETURNING id")).rows[0].id);
+    await pool.query('UPDATE support_mailbox_conversations SET unread_count=CASE WHEN id=$1 THEN 3 ELSE 1 END', [conversationId]);
+    assert.deepEqual(await unreadCount(), { ok: true, count: 4 });
+    await pool.query('UPDATE support_mailbox_conversations SET unread_count=0');
     assert.equal((await fetch(tagsUrl, { method: 'PUT', headers: auth, body: JSON.stringify({ version: 1, tag_ids: [tagId] }) })).status, 200);
     const sharedTags = await (await fetch(`${base}/api/admin/mailbox/conversations/${secondConversation}/tags`, { headers: auth })).json() as any;
     assert.deepEqual(sharedTags.customer.tag_ids, [tagId]);
@@ -141,6 +150,28 @@ test('mailbox API requires agent session and origin, and serves attachments only
     assert.equal(download.status, 200);
     assert.match(download.headers.get('content-disposition') || '', /attachment/);
     assert.deepEqual(Buffer.from(await download.arrayBuffer()), bytes);
+    assert.equal((await fetch(`${base}/api/admin/mailbox/attachments/${attachmentId}?preview=1`, { headers: auth })).status, 415);
+
+    const png = await sharp({ create: { width: 2000, height: 600, channels: 3, background: '#336699' } }).png().toBuffer();
+    const photo = await saveMailboxAttachment({ filename: 'photo.png', contentType: 'image/png', bytes: png, count: 1, totalBytes: png.length });
+    const photoId = (await pool.query(`INSERT INTO support_mailbox_attachments(message_id,filename,mime_type,size_bytes,storage_key)
+      VALUES($1,'photo.png','image/png',$2,$3) RETURNING id`, [messageId, png.length, photo.storageKey])).rows[0].id;
+    const url = `${base}/api/admin/mailbox/attachments/${photoId}`;
+    assert.equal((await fetch(`${url}?preview=1`)).status, 401);
+    const preview = await fetch(`${url}?preview=1`, { headers: auth });
+    assert.equal(preview.status, 200);
+    assert.equal(preview.headers.get('content-disposition'), 'inline');
+    assert.equal(preview.headers.get('content-type'), 'image/webp');
+    assert.equal(preview.headers.get('cache-control'), 'private, no-store');
+    assert.equal(preview.headers.get('x-content-type-options'), 'nosniff');
+    const metadata = await sharp(Buffer.from(await preview.arrayBuffer())).metadata();
+    assert.equal(metadata.width, 1600);
+    assert.equal(metadata.height, 480);
+    await pool.query('UPDATE support_mailbox_attachments SET size_bytes=$1 WHERE id=$2', [5 * 1024 * 1024 + 1, photoId]);
+    assert.equal((await fetch(`${url}?preview=1`, { headers: auth })).status, 415);
+    const original = await fetch(url, { headers: auth });
+    assert.match(original.headers.get('content-disposition') || '', /^attachment/);
+    assert.deepEqual(Buffer.from(await original.arrayBuffer()), png);
   } finally {
     server.close();
     await closeDatabasePools();

@@ -36,7 +36,7 @@ import { cleanupProtectionOrphanEvidence } from './protection-customer-media';
 import { initProtectionNotificationSchema, processProtectionNotifications } from './protection-notification';
 import { initMailboxSchema } from './mailbox-schema';
 import { backfillMailboxOrderLinks } from './mailbox-store';
-import { mailboxConfigured, syncMailboxOnce } from './mailbox-imap';
+import { mailboxConfigured, MailboxSyncError, syncMailboxOnce } from './mailbox-imap';
 import { createMailboxRouter } from './mailbox-routes';
 import { processMailboxReplies } from './mailbox-smtp';
 import { processProtectionFulfillments } from './protection-fulfillment';
@@ -405,7 +405,7 @@ async function startup() {
         if (mailboxRunning) return;
         mailboxRunning = true;
         try { await syncMailboxOnce(); }
-        catch { console.error('[mailbox] IMAP sync failed; check inbox connection status'); }
+        catch (error) { console.error('[mailbox] IMAP sync failed', error instanceof MailboxSyncError ? error.code : 'unknown'); }
         finally { mailboxRunning = false; }
       };
       pollMailbox();

@@ -8,6 +8,14 @@ import { importIncomingMessage, IncomingMailInput, MailboxAttachmentInput } from
 
 export const SUPPORT_MAILBOX_ADDRESS = 'customersupport@reply.us-seel.com';
 const MAX_RAW_BYTES = 36 * 1024 * 1024;
+const RETRYABLE_CONNECT_ERRORS = new Set(['ECONNRESET', 'ETIMEDOUT', 'ETIMEOUT', 'EAI_AGAIN', 'CONNECT_TIMEOUT', 'GREETING_TIMEOUT']);
+
+type SyncFailure = 'imap_connect_failed' | 'imap_auth_failed' | 'imap_open_failed'
+  | 'imap_search_failed' | 'imap_fetch_failed' | 'mailbox_store_failed';
+
+export class MailboxSyncError extends Error {
+  constructor(readonly code: SyncFailure) { super(code); }
+}
 
 export interface PreparedMail extends Omit<IncomingMailInput, 'attachments'> {
   attachments: Array<MailboxAttachmentInput & { bytes?: Buffer }>;
@@ -121,19 +129,40 @@ export async function mailboxSyncStatus() {
   return { configured: mailboxConfigured(), last_success_at: row?.last_success_at || null, last_error: row?.last_error || null };
 }
 
+async function connectMailbox(): Promise<ImapFlow> {
+  for (let attempt = 0; ; attempt++) {
+    const imap = new ImapFlow({ host: 'imap.qiye.aliyun.com', port: 993, secure: true,
+      auth: { user: SUPPORT_MAILBOX_ADDRESS, pass: process.env.SUPPORT_MAILBOX_CLIENT_PASSWORD! },
+      logger: false, connectionTimeout: 15_000, socketTimeout: 30_000 });
+    imap.on('error', () => undefined);
+    try {
+      await imap.connect();
+      return imap;
+    } catch (error) {
+      imap.close();
+      const { authenticationFailed, code } = (error ?? {}) as { authenticationFailed?: boolean; code?: string };
+      if (authenticationFailed) throw new MailboxSyncError('imap_auth_failed');
+      if (attempt > 0 || !code || !RETRYABLE_CONNECT_ERRORS.has(code)) throw new MailboxSyncError('imap_connect_failed');
+      await new Promise(resolve => setTimeout(resolve, 3000));
+    }
+  }
+}
+
 export async function syncMailboxOnce(): Promise<{ imported: number; configured: boolean }> {
   if (!mailboxConfigured()) return { imported: 0, configured: false };
-  const imap = new ImapFlow({ host: 'imap.qiye.aliyun.com', port: 993, secure: true,
-    auth: { user: SUPPORT_MAILBOX_ADDRESS, pass: process.env.SUPPORT_MAILBOX_CLIENT_PASSWORD! },
-    logger: false, socketTimeout: 30_000 });
-  imap.on('error', () => undefined);
+  let imap: ImapFlow | undefined;
+  let failure: SyncFailure = 'imap_connect_failed';
   let imported = 0;
   try {
-    await imap.connect();
+    imap = await connectMailbox();
+    failure = 'imap_open_failed';
     const lock = await imap.getMailboxLock('INBOX', { readOnly: true });
     try {
       const uidValidity = String(imap.mailbox && imap.mailbox.uidValidity || '');
       if (!uidValidity) throw new Error('missing_uidvalidity');
+      const highWaterUid = Number(imap.mailbox && imap.mailbox.uidNext) - 1;
+      if (!Number.isSafeInteger(highWaterUid) || highWaterUid < 0) throw new Error('invalid_uidnext');
+      failure = 'mailbox_store_failed';
       const row = (await query('SELECT uid_validity,last_uid,initial_since FROM support_mailbox_sync_state WHERE mailbox=$1', [SUPPORT_MAILBOX_ADDRESS])).rows[0];
       const state = { uidValidity: row?.uid_validity || null, lastUid: Number(row?.last_uid || 0),
         initialSince: row?.initial_since || null };
@@ -143,11 +172,13 @@ export async function syncMailboxOnce(): Promise<{ imported: number; configured:
           VALUES($1,$2,0,$3) ON CONFLICT(mailbox) DO UPDATE SET uid_validity=$2,last_uid=0,initial_since=$3,updated_at=now()`,
           [SUPPORT_MAILBOX_ADDRESS, uidValidity, plan.initialSince]);
       }
-      const highWaterUid = Number(imap.mailbox && imap.mailbox.uidNext) - 1;
-      if (!Number.isSafeInteger(highWaterUid) || highWaterUid < 0) throw new Error('invalid_uidnext');
+      failure = 'imap_search_failed';
       const remoteUids = await imap.search(plan.query, { uid: true });
-      const uids = selectImportUids(state, uidValidity, remoteUids || []);
+      // A refused SEARCH returns false. Treating it as an empty result would skip the backfill.
+      if (!Array.isArray(remoteUids)) throw new MailboxSyncError(failure);
+      const uids = selectImportUids(state, uidValidity, remoteUids);
       for (const uid of uids) {
+        failure = 'imap_fetch_failed';
         const info = await imap.fetchOne(String(uid), { envelope: true, size: true }, { uid: true });
         if (!info) continue;
         let prepared: PreparedMail;
@@ -158,10 +189,12 @@ export async function syncMailboxOnce(): Promise<{ imported: number; configured:
             ? await parseIncomingRaw(full.source, uidValidity, uid) : stubMail(info, uidValidity, uid); }
           catch { prepared = stubMail(info, uidValidity, uid); }
         }
+        failure = 'mailbox_store_failed';
         await storePreparedMail(prepared);
         await query(`UPDATE support_mailbox_sync_state SET last_uid=$2,updated_at=now() WHERE mailbox=$1`, [SUPPORT_MAILBOX_ADDRESS, uid]);
         imported++;
       }
+      failure = 'mailbox_store_failed';
       if (plan.initialSince) {
         const finalCursor = completedBackfillCursor(uids, highWaterUid,
           uids.at(-1) || cursorForValidity(state, uidValidity));
@@ -172,8 +205,9 @@ export async function syncMailboxOnce(): Promise<{ imported: number; configured:
     } finally { lock.release(); }
     return { imported, configured: true };
   } catch (error) {
-    await query(`INSERT INTO support_mailbox_sync_state(mailbox,last_error) VALUES($1,'connection_or_sync_failed')
-      ON CONFLICT(mailbox) DO UPDATE SET last_error='connection_or_sync_failed',updated_at=now()`, [SUPPORT_MAILBOX_ADDRESS]).catch(() => undefined);
-    throw error;
-  } finally { await imap.logout().catch(() => undefined); }
+    const syncError = error instanceof MailboxSyncError ? error : new MailboxSyncError(failure);
+    await query(`INSERT INTO support_mailbox_sync_state(mailbox,last_error) VALUES($1,$2)
+      ON CONFLICT(mailbox) DO UPDATE SET last_error=$2,updated_at=now()`, [SUPPORT_MAILBOX_ADDRESS, syncError.code]).catch(() => undefined);
+    throw syncError;
+  } finally { await imap?.logout().catch(() => undefined); }
 }

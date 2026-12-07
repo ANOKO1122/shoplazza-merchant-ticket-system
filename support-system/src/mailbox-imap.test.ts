@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
-import { completedBackfillCursor, cursorForValidity, importSearchPlan, parseIncomingRaw, selectImportUids, sourceComplete } from './mailbox-imap';
+import test, { TestContext } from 'node:test';
+import { ImapFlow } from 'imapflow';
+import { Pool } from 'pg';
+import { completedBackfillCursor, cursorForValidity, importSearchPlan, MailboxSyncError, parseIncomingRaw,
+  selectImportUids, sourceComplete, SUPPORT_MAILBOX_ADDRESS, syncMailboxOnce } from './mailbox-imap';
 
 const raw = Buffer.from(`From: Buyer <Buyer@Example.invalid>\r
 To: Customer Support <customersupport@reply.us-seel.com>\r
@@ -70,3 +73,76 @@ test('an empty initial window retains its date boundary until its UID cursor is 
   const incremental = importSearchPlan({ uidValidity: '7', lastUid: 209, initialSince: null }, '7', now);
   assert.deepEqual(incremental.query, { uid: '210:*' });
 });
+
+function mockSync(t: TestContext, options: { connectErrors?: readonly Error[]; search?: readonly number[] | false; fail?: 'open' | 'store' }) {
+  const config = { SUPPORT_MAILBOX_ENABLED: 'true', SUPPORT_MAILBOX_USER: SUPPORT_MAILBOX_ADDRESS, SUPPORT_MAILBOX_CLIENT_PASSWORD: 'test-only' };
+  for (const [key, value] of Object.entries(config)) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  }
+  const clients: ImapFlow[] = [];
+  const writes: { sql: string; value: unknown }[] = [];
+  t.mock.method(ImapFlow.prototype, 'connect', async function(this: ImapFlow) {
+    clients.push(this);
+    const error = options.connectErrors?.[clients.length - 1];
+    if (error) throw error;
+  });
+  t.mock.method(ImapFlow.prototype, 'getMailboxLock', async function(this: ImapFlow) {
+    if (options.fail === 'open') throw new Error('private folder details');
+    Object.assign(this, { mailbox: { uidValidity: 7n, uidNext: 30 } });
+    return { release() {} };
+  });
+  t.mock.method(ImapFlow.prototype, 'search', async () => options.search ?? []);
+  t.mock.method(ImapFlow.prototype, 'fetchOne', async () => { throw new Error('private message details'); });
+  t.mock.method(ImapFlow.prototype, 'logout', async () => true);
+  t.mock.method(Pool.prototype, 'connect', () => { throw new Error('Real database access forbidden'); });
+  t.mock.method(Pool.prototype, 'query', async (sql: string, values: unknown[]) => {
+    if (sql.startsWith('SELECT')) {
+      if (options.fail === 'store') throw new Error('private database details');
+    } else writes.push({ sql, value: values[1] });
+    return { rows: [] };
+  });
+  return { clients, writes };
+}
+
+for (const [code, options] of [
+  ['imap_auth_failed', { connectErrors: [Object.assign(new Error('private auth details'), { authenticationFailed: true, code: 'ECONNRESET' })] }],
+  ['imap_connect_failed', { connectErrors: [Object.assign(new Error('private TLS details'), { code: 'CERT_HAS_EXPIRED' })] }],
+  ['imap_open_failed', { fail: 'open' }],
+  ['imap_search_failed', { search: false }],
+  ['imap_fetch_failed', { search: [29] }],
+  ['mailbox_store_failed', { fail: 'store' }],
+] as const) {
+  test(`reports only ${code} without retrying or advancing the cursor`, async t => {
+    const { clients, writes } = mockSync(t, options);
+    await assert.rejects(syncMailboxOnce(), error => error instanceof MailboxSyncError && error.code === code && error.message === code);
+    assert.equal(clients.length, 1);
+    assert.equal(writes.at(-1)?.value, code);
+    assert.ok(!writes.some(write => /last_success_at|SET last_uid/.test(write.sql)));
+  });
+}
+
+for (const failures of [1, 2]) {
+  test(`retries a transient connection error once with a fresh client (${failures} failed attempts)`, async t => {
+    const reset = Object.assign(new Error('connection reset'), { code: 'ECONNRESET' });
+    const { clients, writes } = mockSync(t, { connectErrors: Array(failures).fill(reset) });
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const result = syncMailboxOnce();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(clients.length, 1);
+    assert.equal(writes.length, 0);
+    t.mock.timers.tick(3000);
+    if (failures === 1) {
+      assert.deepEqual(await result, { configured: true, imported: 0 });
+      assert.equal(writes.find(write => write.sql.includes('SET last_uid'))?.value, 29);
+      assert.match(writes.at(-1)!.sql, /last_success_at=now\(\),last_error=NULL/);
+    } else {
+      await assert.rejects(result, { message: 'imap_connect_failed' });
+      assert.equal(writes.length, 1);
+      assert.equal(writes[0].value, 'imap_connect_failed');
+    }
+    assert.equal(clients.length, 2);
+    assert.notEqual(clients[0], clients[1]);
+  });
+}

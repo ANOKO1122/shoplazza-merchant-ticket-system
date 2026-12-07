@@ -34,6 +34,24 @@ test('conversation shows original notice, escapes incoming content, and separate
   assert.ok(html.includes('输入给顾客的回复，或直接粘贴图片'));
 });
 
+test('only available small images request previews, while originals remain downloadable', () => {
+  const image = { id: 1, filename: 'a.jpg', mime_type: 'image/jpeg', size_bytes: 5 * 1024 * 1024, available: true };
+  const attachments = [image, { ...image, id: 2, filename: 'b.png', mime_type: 'image/png', size_bytes: '1234' },
+    { ...image, id: 3, filename: 'c.webp', mime_type: 'image/webp' },
+    { ...image, id: 4, filename: 'large.jpg', size_bytes: image.size_bytes + 1 },
+    { ...image, id: 5, filename: 'report.pdf', mime_type: 'application/pdf' },
+    { ...image, id: 6, filename: 'missing.jpg', available: false, omitted_reason: 'file_too_large' }];
+  const html = renderToStaticMarkup(<ConversationPane conversation={{ ...conversation, messages: [{ ...conversation.messages[0], attachments }] }}
+    agents={[]} busy={false} mailboxReady={true} loadingOlder={false} error="" onRefresh={() => {}} onLoadOlder={() => {}}
+    onUpdate={async () => {}} onNote={async () => {}} onReply={async () => {}} onLink={async () => {}}
+    onLinkOrder={async () => {}} onSearchClaims={async () => []} />);
+  assert.equal(html.match(/<img [^>]*src="\/api\/admin\/mailbox\/attachments\/\d+\?preview=1"/g)?.length, 3);
+  assert.doesNotMatch(html, /attachments\/[456]\?preview/);
+  for (const id of [1, 2, 3, 4, 5]) assert.ok(html.includes(`href="/api/admin/mailbox/attachments/${id}" download=`));
+  assert.doesNotMatch(html, /attachments\/6/);
+  assert.match(html, /missing.jpg（未保存/);
+});
+
 test('forwarded notification is a manual candidate and its original recipient is visible', () => {
   const html = renderToStaticMarkup(<ConversationPane conversation={{ ...conversation, claim_id: null, claim_no: null,
     candidate_notification: { claim_id: 22, claim_no: 'CL-random', recipient_email: 'buyer@example.invalid', subject: 'Claim update' },

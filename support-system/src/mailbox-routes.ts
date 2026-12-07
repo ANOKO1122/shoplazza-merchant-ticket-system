@@ -5,7 +5,8 @@ import { getRequestAgent } from './auth';
 import { query } from './pg';
 import { mailboxConfigured, mailboxSyncStatus } from './mailbox-imap';
 import { addNote, getConversation, linkClaim, linkProtectionOrder, listConversations, queueReply, updateConversation } from './mailbox-store';
-import { deleteMailboxAttachment, readMailboxAttachment, saveMailboxAttachment } from './mailbox-attachments';
+import { deleteMailboxAttachment, mailboxImagePreview, readMailboxAttachment, saveMailboxAttachment } from './mailbox-attachments';
+import { canPreviewMailboxImage } from './mailbox-domain';
 
 const uploads = multer({ storage: multer.memoryStorage(), limits: { files: 6, fileSize: 10 * 1024 * 1024, fields: 10 } });
 
@@ -60,6 +61,13 @@ export function createMailboxRouter(): express.Router {
   router.get('/status', async (_req, res) => {
     try { res.json({ ok: true, mailbox: await mailboxSyncStatus() }); }
     catch (error) { routeError(res, error); }
+  });
+
+  router.get('/unread-count', async (_req, res) => {
+    try {
+      const result = await query('SELECT COALESCE(SUM(unread_count), 0) AS count FROM support_mailbox_conversations WHERE unread_count > 0');
+      res.set('Cache-Control', 'private, no-store').json({ ok: true, count: Number(result.rows[0].count) });
+    } catch (error) { routeError(res, error); }
   });
 
   router.get('/agents', async (_req, res) => {
@@ -185,12 +193,21 @@ export function createMailboxRouter(): express.Router {
 
   router.get('/attachments/:id', async (req, res) => {
     try {
-      const attachment = (await query(`SELECT storage_key,filename,mime_type FROM support_mailbox_attachments WHERE id=$1`,
+      const attachment = (await query(`SELECT storage_key,filename,mime_type,size_bytes FROM support_mailbox_attachments WHERE id=$1`,
         [numericId(req.params.id)])).rows[0];
       if (!attachment?.storage_key) { res.status(404).end(); return; }
-      const bytes = await readMailboxAttachment(attachment.storage_key);
+      const preview = req.query.preview === '1';
+      if (preview && !canPreviewMailboxImage(attachment.mime_type, Number(attachment.size_bytes))) { res.status(415).end(); return; }
       res.setHeader('Cache-Control', 'private, no-store');
       res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+      const bytes = await readMailboxAttachment(attachment.storage_key);
+      if (preview) {
+        const image = await mailboxImagePreview(bytes, attachment.filename, attachment.mime_type);
+        if (!image) { res.status(415).end(); return; }
+        res.type('image/webp').set('Content-Disposition', 'inline').send(image);
+        return;
+      }
       res.setHeader('Content-Type', attachment.mime_type || 'application/octet-stream');
       res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(attachment.filename)}`);
       res.send(bytes);

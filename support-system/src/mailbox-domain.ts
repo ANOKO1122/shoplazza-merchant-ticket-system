@@ -22,6 +22,11 @@ export function matchNotificationThread(input: {
 
 export type AttachmentPolicyResult = { accepted: true; mimeType: string } | { accepted: false; reason: string };
 
+export function canPreviewMailboxImage(mimeType: string | null, sizeBytes: number): boolean {
+  return sizeBytes > 0 && sizeBytes <= 5 * 1024 * 1024
+    && (mimeType === 'image/jpeg' || mimeType === 'image/png' || mimeType === 'image/webp');
+}
+
 export function attachmentPolicy(input: {
   filename: string;
   contentType: string;
