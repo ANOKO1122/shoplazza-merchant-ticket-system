@@ -8,7 +8,9 @@ import { importIncomingMessage, IncomingMailInput, MailboxAttachmentInput } from
 
 export const SUPPORT_MAILBOX_ADDRESS = 'customersupport@reply.us-seel.com';
 const MAX_RAW_BYTES = 36 * 1024 * 1024;
-const RETRYABLE_CONNECT_ERRORS = new Set(['ECONNRESET', 'ETIMEDOUT', 'ETIMEOUT', 'EAI_AGAIN', 'CONNECT_TIMEOUT', 'GREETING_TIMEOUT']);
+const RETRYABLE_CONNECT_ERRORS = new Set([
+  'ECONNRESET', 'ETIMEDOUT', 'ETIMEOUT', 'EAI_AGAIN', 'CONNECT_TIMEOUT', 'GREETING_TIMEOUT', 'ClosedAfterConnectTLS',
+]);
 
 type SyncFailure = 'imap_connect_failed' | 'imap_auth_failed' | 'imap_open_failed'
   | 'imap_search_failed' | 'imap_fetch_failed' | 'mailbox_store_failed';

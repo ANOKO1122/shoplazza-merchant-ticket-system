@@ -123,9 +123,9 @@ for (const [code, options] of [
   });
 }
 
-for (const failures of [1, 2]) {
-  test(`retries a transient connection error once with a fresh client (${failures} failed attempts)`, async t => {
-    const reset = Object.assign(new Error('connection reset'), { code: 'ECONNRESET' });
+for (const [code, failures] of [['ECONNRESET', 1], ['ClosedAfterConnectTLS', 1], ['ClosedAfterConnectTLS', 2]] as const) {
+  test(`retries ${code} once with a fresh client (${failures} failed attempts)`, async t => {
+    const reset = Object.assign(new Error('unexpected close'), { code });
     const { clients, writes } = mockSync(t, { connectErrors: Array(failures).fill(reset) });
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const result = syncMailboxOnce();
